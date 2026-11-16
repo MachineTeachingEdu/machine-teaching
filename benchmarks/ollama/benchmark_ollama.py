@@ -201,11 +201,197 @@ def configured_models(config: dict[str, Any]) -> list[dict[str, Any]]:
                     "name": item["name"],
                     "label": item.get("label") or item["name"],
                     "options": item.get("options") or {},
+                    "base_url": item.get("base_url"),
+                    "service_name": item.get("service_name"),
+                    "image_tag": item.get("image_tag"),
+                    "image": item.get("image"),
                 }
             )
     if not models:
         raise ValueError("Nenhum modelo configurado.")
     return models
+
+
+def default_cloud_run_service_name(model_name: str, prefix: str = "ollama") -> str:
+    sanitized = "".join(
+        char if char.isalnum() else "-" for char in model_name.lower()
+    )
+    while "--" in sanitized:
+        sanitized = sanitized.replace("--", "-")
+    sanitized = sanitized.strip("-")
+    return f"{prefix}-{sanitized}"[:49].rstrip("-")
+
+
+def default_image_tag(model_name: str) -> str:
+    return model_name.replace(":", "-")
+
+
+def resolve_cloud_run_service_info(
+    cloud_run_cfg: dict[str, Any], model: dict[str, Any]
+) -> dict[str, str]:
+    project_id = (cloud_run_cfg.get("project_id") or "").strip()
+    region = (cloud_run_cfg.get("region") or "southamerica-east1").strip()
+    repository = (cloud_run_cfg.get("repository") or "").strip()
+    image_name = (cloud_run_cfg.get("image_name") or "ollama_bench").strip()
+    registry_host = (
+        cloud_run_cfg.get("registry_host") or f"{region}-docker.pkg.dev"
+    ).strip()
+    service_prefix = (cloud_run_cfg.get("service_prefix") or "ollama").strip()
+
+    service_name = (
+        model.get("service_name")
+        or default_cloud_run_service_name(model["name"], prefix=service_prefix)
+    )
+    image_tag = model.get("image_tag") or default_image_tag(model["name"])
+    image_uri = model.get("image") or (
+        f"{registry_host}/{project_id}/{repository}/{image_name}:{image_tag}"
+    )
+    return {
+        "project_id": project_id,
+        "region": region,
+        "service_name": service_name,
+        "image_tag": image_tag,
+        "image_uri": image_uri,
+    }
+
+
+def get_cloud_run_service_url(
+    service_name: str, project_id: str, region: str
+) -> str | None:
+    command = [
+        "gcloud",
+        "run",
+        "services",
+        "describe",
+        service_name,
+        f"--project={project_id}",
+        f"--region={region}",
+        "--format=value(status.url)",
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode == 0 and result.stdout.strip():
+        return result.stdout.strip()
+    return None
+
+
+def ensure_cloud_run_service(
+    service_info: dict[str, str],
+    cloud_run_cfg: dict[str, Any],
+    *,
+    force_redeploy: bool = False,
+) -> str:
+    service_name = service_info["service_name"]
+    project_id = service_info["project_id"]
+    region = service_info["region"]
+    image_uri = service_info["image_uri"]
+
+    if not force_redeploy:
+        existing_url = get_cloud_run_service_url(service_name, project_id, region)
+        if existing_url:
+            print(
+                f"  [Cloud Run] Serviço '{service_name}' já existe ({existing_url}). Pulando deploy."
+            )
+            return existing_url
+
+    cpu = str(cloud_run_cfg.get("cpu", "4"))
+    memory = str(cloud_run_cfg.get("memory", "8Gi"))
+    concurrency = str(cloud_run_cfg.get("concurrency", 1))
+    min_instances = str(cloud_run_cfg.get("min_instances", 0))
+    max_instances = str(cloud_run_cfg.get("max_instances", 1))
+    timeout_sec = str(cloud_run_cfg.get("timeout_seconds", 600))
+    port = str(cloud_run_cfg.get("port", 8080))
+    cpu_always_allocated = bool(cloud_run_cfg.get("cpu_always_allocated", False))
+
+    print(
+        f"  [Cloud Run] Criando serviço '{service_name}' com imagem '{image_uri}'..."
+    )
+    command = [
+        "gcloud",
+        "run",
+        "deploy",
+        service_name,
+        f"--project={project_id}",
+        f"--region={region}",
+        f"--image={image_uri}",
+        f"--cpu={cpu}",
+        f"--memory={memory}",
+        f"--concurrency={concurrency}",
+        f"--min-instances={min_instances}",
+        f"--max-instances={max_instances}",
+        f"--timeout={timeout_sec}",
+        f"--port={port}",
+        "--no-allow-unauthenticated",
+        "--quiet",
+    ]
+    if cpu_always_allocated:
+        command.append("--no-cpu-throttling")
+    else:
+        command.append("--cpu-throttling")
+
+    subprocess.run(command, check=True)
+    update_max_cmd = [
+        "gcloud",
+        "run",
+        "services",
+        "update",
+        service_name,
+        f"--project={project_id}",
+        f"--region={region}",
+        f"--max-instances={max_instances}",
+        "--quiet",
+    ]
+    subprocess.run(update_max_cmd, capture_output=True, text=True, check=False)
+    service_url = get_cloud_run_service_url(service_name, project_id, region)
+    if not service_url:
+        raise RuntimeError(
+            f"Não foi possível obter a URL do serviço '{service_name}' após o deploy."
+        )
+    return service_url
+
+
+def set_cloud_run_public_access(
+    service_name: str,
+    project_id: str,
+    region: str,
+    *,
+    allow: bool,
+) -> None:
+    action = "add-iam-policy-binding" if allow else "remove-iam-policy-binding"
+    status_label = "LIBERANDO" if allow else "BLOQUEANDO"
+    print(f"  [Cloud Run] {status_label} acesso público em '{service_name}'...")
+    command = [
+        "gcloud",
+        "run",
+        "services",
+        action,
+        service_name,
+        f"--project={project_id}",
+        f"--region={region}",
+        "--member=allUsers",
+        "--role=roles/run.invoker",
+        "--quiet",
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0 and allow:
+        raise RuntimeError(
+            f"Falha ao liberar acesso público em '{service_name}': {result.stderr.strip()}"
+        )
+
+
+def wait_for_ollama_ready(
+    base_url: str, timeout: int, max_wait_seconds: int = 90
+) -> dict[str, dict[str, Any]]:
+    deadline = time.time() + max_wait_seconds
+    last_error: Exception | None = None
+    while time.time() < deadline:
+        try:
+            return get_available_models(base_url, timeout=timeout)
+        except requests.RequestException as exc:
+            last_error = exc
+            time.sleep(3)
+    if last_error:
+        raise last_error
+    raise RuntimeError(f"Serviço em {base_url} não respondeu a tempo.")
 
 
 def get_ollama_version(base_url: str, timeout: int | None) -> dict[str, Any] | None:
@@ -903,6 +1089,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Valida configuração e disponibilidade dos modelos sem gerar respostas.",
     )
+    parser.add_argument(
+        "--redeploy-cloud-run",
+        action="store_true",
+        help="Força um novo deploy no Cloud Run mesmo que o serviço já exista.",
+    )
     return parser.parse_args()
 
 
@@ -912,6 +1103,8 @@ def main() -> int:
     config = load_json(config_path)
 
     base_url = config.get("ollama_base_url", "http://localhost:11434")
+    cloud_run_cfg = config.get("cloud_run") or {}
+    cloud_run_enabled = bool(cloud_run_cfg.get("enabled", False))
     configured_timeout = int(config.get("timeout_seconds", 0))
     timeout = configured_timeout if configured_timeout > 0 else None
     repetitions = args.repetitions or int(config.get("repetitions", 5))
@@ -936,36 +1129,55 @@ def main() -> int:
     if not prompts:
         raise ValueError("Nenhum prompt selecionado para executar.")
 
-    try:
-        available_models = get_available_models(base_url, timeout or 10)
-    except requests.RequestException as exc:
-        print(
-            f"Não foi possível conectar ao Ollama em {base_url}: {compact_error(exc)}",
-            file=sys.stderr,
-        )
-        print("Verifique se o serviço está em execução e tente novamente.", file=sys.stderr)
-        return 1
-    runnable_models = []
-    missing_models = []
-    for model in models:
-        if model["name"] in available_models:
-            runnable_models.append(model)
-        else:
-            missing_models.append(model["name"])
+    available_models: dict[str, dict[str, Any]] = {}
+    runnable_models: list[dict[str, Any]] = []
+    missing_models: list[str] = []
 
-    print(f"Ollama: {base_url}")
-    print(f"Prompts: {len(prompts)}")
-    print(f"Modelos disponíveis para execução: {len(runnable_models)}")
-    if missing_models:
-        print("Modelos ausentes no Ollama local:")
-        for model_name in missing_models:
-            print(f"  - {model_name}")
+    if cloud_run_enabled:
+        print("Modo Cloud Run: ATIVADO (1 serviço por modelo)")
+        print(f"Prompts: {len(prompts)}")
+        print(f"Modelos selecionados: {len(models)}")
+        for model in models:
+            info = resolve_cloud_run_service_info(cloud_run_cfg, model)
+            existing_url = get_cloud_run_service_url(
+                info["service_name"], info["project_id"], info["region"]
+            )
+            status_str = f"JÁ EXISTE ({existing_url})" if existing_url else "SERÁ CRIADO NO DEPLOY"
+            print(
+                f"  - {model['name']} -> serviço '{info['service_name']}' | imagem '{info['image_uri']}' [{status_str}]"
+            )
+        if args.dry_run:
+            return 0
+        runnable_models = list(models)
+    else:
+        try:
+            available_models = get_available_models(base_url, timeout or 10)
+        except requests.RequestException as exc:
+            print(
+                f"Não foi possível conectar ao Ollama em {base_url}: {compact_error(exc)}",
+                file=sys.stderr,
+            )
+            print("Verifique se o serviço está em execução e tente novamente.", file=sys.stderr)
+            return 1
+        for model in models:
+            if model["name"] in available_models:
+                runnable_models.append(model)
+            else:
+                missing_models.append(model["name"])
 
-    if args.dry_run:
-        return 0 if runnable_models else 1
-    if not runnable_models:
-        print("Nenhum modelo configurado está disponível. Use `ollama list` para conferir.")
-        return 1
+        print(f"Ollama: {base_url}")
+        print(f"Prompts: {len(prompts)}")
+        print(f"Modelos disponíveis para execução: {len(runnable_models)}")
+        if missing_models:
+            print("Modelos ausentes no Ollama local:")
+            for model_name in missing_models:
+                print(f"  - {model_name}")
+
+        if args.dry_run:
+            return 0 if runnable_models else 1
+        if not runnable_models:
+            print("Nenhum modelo configurado está disponível. Use `ollama list` para conferir.")
+            return 1
 
     run_id = str(uuid.uuid4())
     output_dir = Path(config.get("output_dir", "benchmarks/ollama/results"))
@@ -977,8 +1189,9 @@ def main() -> int:
         "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "config_path": str(config_path),
         "prompt_path": str(prompt_path),
-        "ollama_base_url": base_url,
-        "ollama_version": get_ollama_version(base_url, timeout or 10),
+        "ollama_base_url": "cloud_run_per_service" if cloud_run_enabled else base_url,
+        "cloud_run": cloud_run_cfg if cloud_run_enabled else None,
+        "ollama_version": None if cloud_run_enabled else get_ollama_version(base_url, timeout or 10),
         "repetitions": repetitions,
         "warmup_runs": warmup_runs,
         "generation_options": global_options,
@@ -995,43 +1208,85 @@ def main() -> int:
     completed = 0
 
     for model in runnable_models:
-        if warmup_runs > 0:
-            print(f"Aquecendo {model['name']} ({warmup_runs}x)...")
-            warmup_errors = run_warmups(
-                base_url=base_url,
-                model=model,
-                prompt=first_prompt,
-                global_options=global_options,
-                keep_alive=keep_alive,
-                timeout=timeout,
-                warmup_runs=warmup_runs,
-            )
-            if warmup_errors:
-                print(f"  Aquecimento com erro: {warmup_errors[-1]}")
+        model_base_url = model.get("base_url") or base_url
+        service_info: dict[str, str] | None = None
+        manage_iam = bool(cloud_run_cfg.get("manage_public_access", True))
 
-        for prompt in prompts:
-            for repetition in range(1, repetitions + 1):
-                completed += 1
-                print(
-                    f"[{completed}/{total_tests}] {model['name']} | "
-                    f"{prompt['id']} | repetição {repetition}"
+        if cloud_run_enabled:
+            print(f"\n=== Preparando Cloud Run para {model['name']} ===")
+            service_info = resolve_cloud_run_service_info(cloud_run_cfg, model)
+            model_base_url = model.get("base_url") or ensure_cloud_run_service(  #Faz o deploy do serviço no Cloud Run
+                service_info,
+                cloud_run_cfg,
+                force_redeploy=args.redeploy_cloud_run,
+            )
+
+        try:
+            if cloud_run_enabled and service_info and manage_iam:
+                set_cloud_run_public_access(   #Deixa o acesso público para o serviço do Cloud Run
+                    service_info["service_name"],
+                    service_info["project_id"],
+                    service_info["region"],
+                    allow=True,
                 )
-                row = run_single_test(
-                    run_id=run_id,
-                    base_url=base_url,
+                print(f"  [Cloud Run] Aguardando serviço responder em {model_base_url}...")
+                available_models = wait_for_ollama_ready(
+                    model_base_url,
+                    timeout=30,
+                    max_wait_seconds=int(cloud_run_cfg.get("ready_timeout_seconds", 120)),
+                )
+                if metadata.get("ollama_version") is None:
+                    metadata["ollama_version"] = get_ollama_version(model_base_url, 15)
+                    write_json(run_dir / "metadata.json", metadata)
+
+            if warmup_runs > 0:
+                print(f"Aquecendo {model['name']} ({warmup_runs}x)...")
+                warmup_errors = run_warmups(
+                    base_url=model_base_url,
                     model=model,
-                    model_metadata=available_models.get(model["name"], {}),
-                    prompt=prompt,
-                    repetition=repetition,
+                    prompt=first_prompt,
                     global_options=global_options,
                     keep_alive=keep_alive,
                     timeout=timeout,
-                    resource_interval=resource_interval,
+                    warmup_runs=warmup_runs,
                 )
-                rows.append(row)
-                write_partial_results(run_dir, rows)
-                if not row["success"]:
-                    print(f"  Erro: {row['error']}")
+                if warmup_errors:
+                    print(f"  Aquecimento com erro: {warmup_errors[-1]}")
+
+            for prompt in prompts:
+                for repetition in range(1, repetitions + 1):
+                    completed += 1
+                    print(
+                        f"[{completed}/{total_tests}] {model['name']} | "
+                        f"{prompt['id']} | repetição {repetition}"
+                    )
+                    row = run_single_test(
+                        run_id=run_id,
+                        base_url=model_base_url,
+                        model=model,
+                        model_metadata=available_models.get(model["name"], {}),
+                        prompt=prompt,
+                        repetition=repetition,
+                        global_options=global_options,
+                        keep_alive=keep_alive,
+                        timeout=timeout,
+                        resource_interval=resource_interval,
+                    )
+                    if service_info:
+                        row["cloud_run_service"] = service_info["service_name"]
+                        row["cloud_run_url"] = model_base_url
+                    rows.append(row)
+                    write_partial_results(run_dir, rows)
+                    if not row["success"]:
+                        print(f"  Erro: {row['error']}")
+        finally:
+            if cloud_run_enabled and service_info and manage_iam:
+                set_cloud_run_public_access(   #Remove o acesso público para o serviço do Cloud Run após os testes com o modelo
+                    service_info["service_name"],
+                    service_info["project_id"],
+                    service_info["region"],
+                    allow=False,
+                )
 
     summary_rows = summarize_results(rows)
 
