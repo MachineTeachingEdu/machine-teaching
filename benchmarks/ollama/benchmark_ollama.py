@@ -608,6 +608,8 @@ def call_ollama_generate(
     ) as response:
         response.raise_for_status()
         for line in response.iter_lines(decode_unicode=True):
+            if timeout and (time.perf_counter() - started_at) > timeout:
+                raise TimeoutError(f"Tempo limite de {timeout}s excedido.")
             if not line:
                 continue
             chunk = json.loads(line)
@@ -1239,6 +1241,7 @@ def main() -> int:
                     metadata["ollama_version"] = get_ollama_version(model_base_url, 15)
                     write_json(run_dir / "metadata.json", metadata)
 
+            model_timed_out = False
             if warmup_runs > 0:
                 print(f"Aquecendo {model['name']} ({warmup_runs}x)...")
                 warmup_errors = run_warmups(
@@ -1252,26 +1255,48 @@ def main() -> int:
                 )
                 if warmup_errors:
                     print(f"  Aquecimento com erro: {warmup_errors[-1]}")
+                    if "Timeout" in warmup_errors[-1]:
+                        model_timed_out = True
+                        print(
+                            f"  [Timeout] {model['name']} excedeu {timeout}s no aquecimento. Pulando modelo."
+                        )
 
             for prompt in prompts:
                 for repetition in range(1, repetitions + 1):
                     completed += 1
-                    print(
-                        f"[{completed}/{total_tests}] {model['name']} | "
-                        f"{prompt['id']} | repetição {repetition}"
-                    )
-                    row = run_single_test(
-                        run_id=run_id,
-                        base_url=model_base_url,
-                        model=model,
-                        model_metadata=available_models.get(model["name"], {}),
-                        prompt=prompt,
-                        repetition=repetition,
-                        global_options=global_options,
-                        keep_alive=keep_alive,
-                        timeout=timeout,
-                        resource_interval=resource_interval,
-                    )
+                    if model_timed_out:
+                        print(
+                            f"[{completed}/{total_tests}] {model['name']} | "
+                            f"{prompt['id']} | repetição {repetition} (PULADO POR TIMEOUT)"
+                        )
+                        row = {
+                            "run_id": run_id,
+                            "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                            "model": model["name"],
+                            "model_label": model["label"],
+                            "prompt_id": prompt["id"],
+                            "prompt_category": prompt["category"],
+                            "repetition": repetition,
+                            "success": False,
+                            "error": f"TimeoutError: Modelo pulado após exceder {timeout}s.",
+                        }
+                    else:
+                        print(
+                            f"[{completed}/{total_tests}] {model['name']} | "
+                            f"{prompt['id']} | repetição {repetition}"
+                        )
+                        row = run_single_test(
+                            run_id=run_id,
+                            base_url=model_base_url,
+                            model=model,
+                            model_metadata=available_models.get(model["name"], {}),
+                            prompt=prompt,
+                            repetition=repetition,
+                            global_options=global_options,
+                            keep_alive=keep_alive,
+                            timeout=timeout,
+                            resource_interval=resource_interval,
+                        )
                     if service_info:
                         row["cloud_run_service"] = service_info["service_name"]
                         row["cloud_run_url"] = model_base_url
@@ -1279,6 +1304,11 @@ def main() -> int:
                     write_partial_results(run_dir, rows)
                     if not row["success"]:
                         print(f"  Erro: {row['error']}")
+                        if not model_timed_out and "Timeout" in (row.get("error") or ""):
+                            model_timed_out = True
+                            print(
+                                f"  [Timeout] {model['name']} excedeu {timeout}s. Pulando restante do modelo."
+                            )
         finally:
             if cloud_run_enabled and service_info and manage_iam:
                 set_cloud_run_public_access(   #Remove o acesso público para o serviço do Cloud Run após os testes com o modelo
